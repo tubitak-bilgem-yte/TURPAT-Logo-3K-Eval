@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Dict, Iterable, Optional
+from typing import Dict, Iterable, Optional, Sequence
 
 from datasets import load_dataset
 from PIL import Image
@@ -23,12 +23,102 @@ class TripletRecord:
     negative_id: str
 
 
+@dataclass(frozen=True)
+class TripletIntegrityReport:
+    """Summary of degenerate or duplicate triplets detected by content hash."""
+
+    anchor_eq_negative_rows: tuple[int, ...]
+    positive_eq_negative_rows: tuple[int, ...]
+    anchor_eq_positive_rows: tuple[int, ...]
+    duplicate_triplet_rows: tuple[tuple[int, int], ...]
+
+    @property
+    def has_issues(self) -> bool:
+        return bool(
+            self.anchor_eq_negative_rows
+            or self.positive_eq_negative_rows
+            or self.duplicate_triplet_rows
+        )
+
+
 @dataclass
 class BenchmarkData:
     """Loaded triplets and deduplicated images."""
 
     triplets: list[TripletRecord]
     images: Dict[str, Image.Image]
+
+
+def analyze_triplet_integrity(triplets: Sequence[TripletRecord]) -> TripletIntegrityReport:
+    """Inspect triplets for identical-image collisions and exact duplicate rows."""
+
+    anchor_eq_neg: list[int] = []
+    pos_eq_neg: list[int] = []
+    anchor_eq_pos: list[int] = []
+    duplicates: list[tuple[int, int]] = []
+    seen: dict[tuple[str, str, str], int] = {}
+
+    for triplet in triplets:
+        if triplet.anchor_id == triplet.negative_id:
+            anchor_eq_neg.append(triplet.row_id)
+        if triplet.positive_id == triplet.negative_id:
+            pos_eq_neg.append(triplet.row_id)
+        if triplet.anchor_id == triplet.positive_id:
+            anchor_eq_pos.append(triplet.row_id)
+
+        key = (triplet.anchor_id, triplet.positive_id, triplet.negative_id)
+        if key in seen:
+            duplicates.append((seen[key], triplet.row_id))
+        else:
+            seen[key] = triplet.row_id
+
+    return TripletIntegrityReport(
+        anchor_eq_negative_rows=tuple(anchor_eq_neg),
+        positive_eq_negative_rows=tuple(pos_eq_neg),
+        anchor_eq_positive_rows=tuple(anchor_eq_pos),
+        duplicate_triplet_rows=tuple(duplicates),
+    )
+
+
+def filter_degenerate_triplets(
+    data: BenchmarkData,
+    *,
+    drop_anchor_eq_negative: bool = True,
+    drop_positive_eq_negative: bool = True,
+    drop_duplicate_triplets: bool = True,
+    drop_anchor_eq_positive: bool = False,
+) -> BenchmarkData:
+    """Return a filtered BenchmarkData removing selected degenerate or duplicate triplets."""
+
+    seen: set[tuple[str, str, str]] = set()
+    kept_triplets: list[TripletRecord] = []
+
+    for triplet in data.triplets:
+        if drop_anchor_eq_negative and triplet.anchor_id == triplet.negative_id:
+            continue
+        if drop_positive_eq_negative and triplet.positive_id == triplet.negative_id:
+            continue
+        if drop_anchor_eq_positive and triplet.anchor_id == triplet.positive_id:
+            continue
+
+        key = (triplet.anchor_id, triplet.positive_id, triplet.negative_id)
+        if drop_duplicate_triplets and key in seen:
+            continue
+        seen.add(key)
+        kept_triplets.append(triplet)
+
+    if not kept_triplets:
+        raise ValueError("All triplets were filtered out as degenerate.")
+
+    referenced_ids = {
+        image_id
+        for triplet in kept_triplets
+        for image_id in (triplet.anchor_id, triplet.positive_id, triplet.negative_id)
+    }
+    kept_images = {
+        image_id: image for image_id, image in data.images.items() if image_id in referenced_ids
+    }
+    return BenchmarkData(triplets=kept_triplets, images=kept_images)
 
 
 def ensure_rgb(image: Image.Image) -> Image.Image:
@@ -71,7 +161,7 @@ def load_triplet_dataset(
     split: str = "train",
     limit: Optional[int] = None,
     cache_dir: Optional[str] = None,
-    token: bool | str | None = True,
+    token: bool | str | None = None,
 ) -> BenchmarkData:
     """Load triplets from Hugging Face and deduplicate images by content hash."""
 

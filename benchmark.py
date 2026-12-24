@@ -12,7 +12,11 @@ import numpy as np
 import torch
 from PIL import Image, ImageFilter, ImageOps
 
-from dataloader import load_triplet_dataset
+from dataloader import (
+    analyze_triplet_integrity,
+    filter_degenerate_triplets,
+    load_triplet_dataset,
+)
 from metrics import compute_triplet_metrics, write_summary_files
 from models.base import validate_embedding_batch
 from models.custom import parse_custom_model_specs
@@ -48,6 +52,11 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=1.0,
         help="Positive temperature tau used for Temperature-Scaled Triplet Confidence.",
+    )
+    parser.add_argument(
+        "--exclude-degenerate",
+        action="store_true",
+        help="Exclude anchor==negative, positive==negative, and exact duplicate triplets before scoring.",
     )
     parser.add_argument("--list-models", action="store_true", help="List registered model keys and exit.")
     parser.add_argument(
@@ -337,9 +346,29 @@ def main() -> None:
         split=args.split,
         limit=args.limit,
         cache_dir=args.cache_dir,
-        token=True,
+        token=None,
     )
     print(f"Loaded {len(data.triplets)} triplets with {len(data.images)} unique images.", flush=True)
+
+    integrity = analyze_triplet_integrity(data.triplets)
+    if integrity.has_issues or integrity.anchor_eq_positive_rows:
+        print(
+            "Triplet integrity check: "
+            f"anchor==negative={len(integrity.anchor_eq_negative_rows)} "
+            f"(rows={list(integrity.anchor_eq_negative_rows)}), "
+            f"positive==negative={len(integrity.positive_eq_negative_rows)}, "
+            f"duplicates={len(integrity.duplicate_triplet_rows)}, "
+            f"anchor==positive={len(integrity.anchor_eq_positive_rows)}.",
+            flush=True,
+        )
+    if args.exclude_degenerate:
+        before = len(data.triplets)
+        data = filter_degenerate_triplets(data)
+        print(
+            f"Excluded {before - len(data.triplets)} degenerate/duplicate triplets "
+            f"({len(data.triplets)} remaining, {len(data.images)} unique images).",
+            flush=True,
+        )
 
     summaries = [run_model(model_key, data, args, output_dir, custom_models) for model_key in args.models]
     write_summary_files(summaries, output_dir / "results")
